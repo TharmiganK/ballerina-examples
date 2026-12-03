@@ -1,4 +1,5 @@
 import ballerina/http;
+import ballerina/lang.runtime;
 import ballerinax/aws.auth;
 import ballerinax/aws.sqs;
 
@@ -22,7 +23,11 @@ final http:Client downstreamClient = check new (downstreamUrl, timeout = 10);
 public function main() returns error? {
     check validateConfig(consumerConfig, breakerConfig);
     PollingCircuitBreaker breaker = new (DOWNSTREAM_SYSTEM, breakerConfig);
-    QueueConsumer consumer = new (sqsClient, queueUrl, dlqUrl, breaker, consumerConfig);
+    final QueueConsumer consumer = new (sqsClient, queueUrl, dlqUrl, breaker, consumerConfig);
+    // Called on SIGTERM, e.g. when Kubernetes stops the pod. The program exits once the handler returns.
+    runtime:onGracefulStop(isolated function() returns error? {
+        consumer.stop();
+    });
     consumer.run();
 }
 

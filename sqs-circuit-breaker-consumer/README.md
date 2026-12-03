@@ -263,7 +263,9 @@ sequenceDiagram
             C->>Q: receiveMessage (long poll, up to 20 s)
             Q-->>C: messages
             loop each message in the batch
-                alt the circuit opened during this batch
+                alt the consumer is stopping
+                    C->>Q: return it immediately
+                else the circuit opened during this batch
                     C->>Q: return it until the circuit may close
                 else its FIFO group is held back in this batch
                     C->>Q: return it immediately
@@ -462,7 +464,17 @@ The consumer is a long-running worker: `main` starts the polling loop, and the l
 
 If you only need to process messages in windows, for example a nightly batch, change `run` to return when a receive comes back empty, and also when the circuit opens, so that a run does not wait out an outage.
 
-**Shutdown:** the sample does not handle SIGTERM. When the process is stopped, for example on a redeploy, the message being processed is cut off and is delivered again after its visibility timeout; the idempotency key makes that harmless. To stop cleanly, call `QueueConsumer.stop()` from a shutdown hook: the loop then finishes its current batch and returns.
+### Shutdown
+
+`main` registers `QueueConsumer.stop()` with `runtime:onGracefulStop`, which Ballerina calls when the process receives SIGTERM, for example when Kubernetes stops a pod on a redeploy or scale-down. The process exits once `stop()` returns:
+
+1. The message being processed is finished, and its result is recorded as usual.
+2. The rest of its batch is returned to the queue at once with a visibility timeout of 0, so another replica can pick it up straight away.
+3. No new receive is started. A receive that is already waiting returns within `waitTimeSeconds`, and any messages it brings are returned to the queue too.
+
+A stop therefore takes at most `waitTimeSeconds` (20 s by default) or the time one message takes (the HTTP timeout, 10 s), whichever is longer. Kubernetes' default `terminationGracePeriodSeconds` of 30 s covers this; raise it if you increase the HTTP timeout. If the process is killed before it finishes, the message being processed is delivered again after its visibility timeout, and the idempotency key makes that harmless.
+
+SIGTERM must reach the Java process. In a container image, start it in the exec form, e.g. `CMD ["java", "-jar", "sqs_circuit_breaker_consumer.jar"]`, not through a shell that does not forward signals.
 
 ## Integration tests
 
@@ -492,7 +504,7 @@ AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test SQS_IT_REGION=us-east-1 \
 What the tests do:
 
 - **Setup:** each test creates its own standard source queue and DLQ, with a unique `sqs-cb-it-…` name and a redrive policy from the source queue to the DLQ. A mock downstream system starts on port 19090 (the `downstreamUrl` in `tests/Config.toml`), and each test sets the HTTP status it returns.
-- **Tests:** a valid message is processed and deleted; an invalid message reaches the DLQ with its error attributes; a downstream 404 reaches the DLQ and keeps the circuit closed; repeated 503s reach the DLQ after `maxAttempts`; and an outage opens the circuit without sending anything to the DLQ, then the backlog drains after recovery.
+- **Tests:** a valid message is processed and deleted; an invalid message reaches the DLQ with its error attributes; a downstream 404 reaches the DLQ and keeps the circuit closed; repeated 503s reach the DLQ after `maxAttempts`; an outage opens the circuit without sending anything to the DLQ, then the backlog drains after recovery; and `stop()` finishes the message being processed and returns the rest of the batch to the queue at once.
 - **Cleanup:** every consumer is stopped after each test, and every queue the run created is deleted when the group finishes, also when a test fails.
 
 The identity running the tests needs `sqs:CreateQueue`, `sqs:DeleteQueue`, `sqs:GetQueueAttributes`, `sqs:SendMessage`, `sqs:ReceiveMessage`, `sqs:DeleteMessage` and `sqs:ChangeMessageVisibility`. A full run takes a few minutes and costs a few hundred SQS requests. Port 19090 must be free.
@@ -506,6 +518,5 @@ The sample keeps the circuit breaker minimal. Common extensions:
 - **Health-check trials:** call a health endpoint instead of using a real message, so trials use up no receives.
 - **Shared state across replicas,** so all instances open and close together.
 - **Blocking a FIFO group after a DLQ move,** when messages depend on each other. This needs a shared store of blocked groups, and a replay process that sends the fixed message first and the rest in order.
-- **Graceful shutdown:** call `QueueConsumer.stop()` on SIGTERM, so the current batch finishes before the process exits. See [Deployment](#deployment).
 - **Metrics:** publish the circuit state and DLQ counts instead of only logging them.
 - **Parallel processing:** process different FIFO groups, or standard-queue messages, concurrently.

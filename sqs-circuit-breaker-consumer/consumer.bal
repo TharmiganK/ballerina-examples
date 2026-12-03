@@ -5,6 +5,7 @@ import ballerinax/aws.sqs;
 const int MAX_ATTRIBUTE_LENGTH = 256;
 const string ERROR_MESSAGE_ATTRIBUTE = "errorMessage";
 const string SOURCE_QUEUE_ATTRIBUTE = "sourceQueueUrl";
+const decimal STOP_CHECK_INTERVAL_SECONDS = 0.5;
 
 # Polls one SQS queue with `sqs:Client`, letting a circuit breaker decide when to poll.
 #
@@ -17,6 +18,7 @@ public isolated class QueueConsumer {
     private final PollingCircuitBreaker breaker;
     private final ConsumerConfig & readonly config;
     private boolean running = true;
+    private boolean polling = false;
 
     public isolated function init(sqs:Client sqsClient, string queueUrl, string dlqUrl,
             PollingCircuitBreaker breaker, ConsumerConfig config) {
@@ -28,12 +30,15 @@ public isolated class QueueConsumer {
     }
 
     public isolated function run() {
+        lock {
+            self.polling = true;
+        }
         log:printInfo("Consumer started", queueUrl = self.queueUrl);
         while self.isRunning() {
             // Ask the circuit breaker first. While it is open, nothing is received.
             PollPermit permit = self.breaker.acquirePermit();
             if permit.mode == WAIT {
-                runtime:sleep(permit.waitSeconds);
+                self.sleepWhileRunning(permit.waitSeconds);
                 continue;
             }
             sqs:Message[]|sqs:Error messages = self.sqsClient->receiveMessage(self.queueUrl,
@@ -44,18 +49,43 @@ public isolated class QueueConsumer {
                     messageSystemAttributeNames = [sqs:APPROXIMATE_RECEIVE_COUNT, sqs:MESSAGE_GROUP_ID]);
             if messages is sqs:Error {
                 log:printError("Failed to receive messages", messages, queueUrl = self.queueUrl);
-                runtime:sleep(self.config.receiveErrorBackoffSeconds);
+                self.sleepWhileRunning(self.config.receiveErrorBackoffSeconds);
                 continue;
             }
             self.handleBatch(messages);
         }
+        lock {
+            self.polling = false;
+        }
         log:printInfo("Consumer stopped", queueUrl = self.queueUrl);
     }
 
-    # Stops polling after the current batch.
+    # Stops polling and returns once `run` has returned. The message being processed is finished, and the rest of
+    # its batch is returned to the queue at once. A receive already waiting can take up to `waitTimeSeconds`.
     public isolated function stop() {
         lock {
             self.running = false;
+        }
+        while self.isPolling() {
+            runtime:sleep(STOP_CHECK_INTERVAL_SECONDS);
+        }
+    }
+
+    private isolated function isPolling() returns boolean {
+        lock {
+            return self.polling;
+        }
+    }
+
+    # Sleeps in short steps so that `stop` does not have to wait for a long sleep to end.
+    #
+    # + seconds - How long to sleep unless the consumer is stopped
+    private isolated function sleepWhileRunning(decimal seconds) {
+        decimal remaining = seconds;
+        while remaining > 0d && self.isRunning() {
+            decimal step = decimal:min(remaining, STOP_CHECK_INTERVAL_SECONDS);
+            runtime:sleep(step);
+            remaining -= step;
         }
     }
 
@@ -70,6 +100,10 @@ public isolated class QueueConsumer {
         // batch must wait too, or they would be processed out of order.
         map<boolean> blockedGroups = {};
         foreach sqs:Message message in messages {
+            if !self.isRunning() {
+                self.returnToQueue(message, delaySeconds = 0);
+                continue;
+            }
             if self.breaker.currentState() == OPEN {
                 // The circuit opened during this batch: return the rest unprocessed until it may close. If the open
                 // period ends mid-batch, the next message is processed as the half-open trial.
