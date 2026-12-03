@@ -2,6 +2,7 @@
 org = "example"
 name = "sqs_circuit_breaker_consumer"
 version = "0.1.0"
+license = ["Apache-2.0"]
 distribution = "2201.14.0"
 
 [build-options]
