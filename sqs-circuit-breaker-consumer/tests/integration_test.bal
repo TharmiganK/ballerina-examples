@@ -7,6 +7,7 @@ import ballerina/http;
 import ballerina/lang.runtime;
 import ballerina/os;
 import ballerina/test;
+import ballerina/time;
 import ballerina/uuid;
 import ballerinax/aws.auth;
 import ballerinax/aws.sqs;
@@ -34,15 +35,25 @@ final ConsumerConfig integrationConsumerConfig = {
 final BreakerConfig neverOpens = {consecutiveFailureThreshold: (), rollingWindow: {requestVolumeThreshold: 1000}};
 
 isolated int downstreamStatus = 200;
+isolated decimal downstreamDelaySeconds = 0;
+isolated int downstreamRequests = 0;
 isolated string[] acceptedEventIds = [];
 
 final http:Service mockDownstream = isolated service object {
     isolated resource function post orders/[string orderId]/events(@http:Payload OrderEvent event)
             returns http:Response {
         int status = 200;
+        decimal delay = 0;
         lock {
             status = downstreamStatus;
         }
+        lock {
+            downstreamRequests += 1;
+        }
+        lock {
+            delay = downstreamDelaySeconds;
+        }
+        runtime:sleep(delay);
         if status < 300 {
             lock {
                 acceptedEventIds.push(event.eventId);
@@ -84,6 +95,7 @@ function stopConsumers() {
         }
     }
     runningConsumers = [];
+    setDownstreamDelay(0);
 }
 
 @test:AfterGroups {value: [INTEGRATION], alwaysRun: true}
@@ -195,6 +207,35 @@ function circuitOpensDuringOutageAndRecovers() returns error? {
     test:assertEquals(actual = check receiveAll(sqsClient, queues.dlqUrl), expected = []);
 }
 
+@test:Config {groups: [INTEGRATION], enable: integrationEnabled}
+function stopFinishesCurrentMessageAndReturnsTheRest() returns error? {
+    sqs:Client sqsClient = check getIntegrationClient();
+    QueuePair queues = check createQueuePair(sqsClient);
+    setDownstreamStatus(200);
+    setDownstreamDelay(3);
+    string[] eventIds = [];
+    foreach int _ in 1 ... 4 {
+        eventIds.push(check sendOrderEvent(sqsClient, queues.queueUrl));
+    }
+    int requestsBefore = downstreamRequestCount();
+
+    _ = startConsumer(sqsClient, queues, neverOpens);
+    test:assertTrue(eventually(() => downstreamRequestCount() > requestsBefore), msg = "processing started");
+    [QueueConsumer, future<()>] [consumer, _] = runningConsumers[runningConsumers.length() - 1];
+    consumer.stop();
+
+    int accepted = eventIds.filter(id => isAccepted(id)).length();
+    test:assertEquals(actual = accepted, expected = 1, msg = "the message being processed was finished");
+    // The visibility timeout is 20 s, so seeing the other messages within a few seconds means they were returned.
+    // A receive count of 2 shows the consumer had received them; SQS may return only part of a batch.
+    sqs:Message[] returned = check receiveFor(sqsClient, queues.queueUrl, 5);
+    test:assertEquals(actual = returned.length(), expected = 3, msg = "the rest of the batch was returned at once");
+    foreach sqs:Message message in returned {
+        test:assertEquals(actual = receiveCountOf(message), expected = 2,
+                msg = "the returned message had been received by the consumer");
+    }
+}
+
 function createIntegrationClient() returns sqs:Client|error {
     if integrationEndpoint != "" {
         return new ({region: integrationRegion, auth: auth:DEFAULT_CREDENTIALS,
@@ -252,6 +293,18 @@ function setDownstreamStatus(int status) {
     }
 }
 
+function setDownstreamDelay(decimal seconds) {
+    lock {
+        downstreamDelaySeconds = seconds;
+    }
+}
+
+function downstreamRequestCount() returns int {
+    lock {
+        return downstreamRequests;
+    }
+}
+
 function isAccepted(string eventId) returns boolean {
     lock {
         return acceptedEventIds.indexOf(eventId) !is ();
@@ -293,6 +346,21 @@ function receiveAll(sqs:Client sqsClient, string queueUrl) returns string[]|erro
         maxNumberOfMessages = 10);
     return from sqs:Message message in messages
         select message.body ?: "";
+}
+
+# + sqsClient - The SQS client
+# + queueUrl - The queue to read
+# + seconds - How long to keep receiving
+# + return - The messages received in that time, with their receive counts
+function receiveFor(sqs:Client sqsClient, string queueUrl, decimal seconds) returns sqs:Message[]|error {
+    sqs:Message[] received = [];
+    decimal deadline = time:monotonicNow() + seconds;
+    while time:monotonicNow() < deadline {
+        sqs:Message[] messages = check sqsClient->receiveMessage(queueUrl, waitTimeSeconds = 1,
+            maxNumberOfMessages = 10, messageSystemAttributeNames = [sqs:APPROXIMATE_RECEIVE_COUNT]);
+        received.push(...messages);
+    }
+    return received;
 }
 
 function attributeOf(sqs:Message message, string name) returns string? {
