@@ -34,6 +34,18 @@ public isolated class QueueConsumer {
             self.polling = true;
         }
         log:printInfo("Consumer started", queueUrl = self.queueUrl);
+        error? failure = trap self.poll();
+        log:printInfo("Consumer stopped", queueUrl = self.queueUrl);
+        lock {
+            self.polling = false;
+        }
+        if failure is error {
+            // Clear `polling` first, so that a pending `stop` returns instead of waiting forever.
+            panic failure;
+        }
+    }
+
+    private isolated function poll() {
         while self.isRunning() {
             // Ask the circuit breaker first. While it is open, nothing is received.
             PollPermit permit = self.breaker.acquirePermit();
@@ -54,14 +66,11 @@ public isolated class QueueConsumer {
             }
             self.handleBatch(messages);
         }
-        lock {
-            self.polling = false;
-        }
-        log:printInfo("Consumer stopped", queueUrl = self.queueUrl);
     }
 
-    # Stops polling and returns once `run` has returned. The message being processed is finished, and the rest of
-    # its batch is returned to the queue at once. A receive already waiting can take up to `waitTimeSeconds`.
+    # Stops polling and returns once `run` has returned, or at once if `run` has not started. The message being
+    # processed is finished, and the rest of its batch is returned to the queue: at once while the circuit is closed,
+    # after the open period while it is open. A receive already waiting can take up to `waitTimeSeconds`.
     public isolated function stop() {
         lock {
             self.running = false;
@@ -101,7 +110,8 @@ public isolated class QueueConsumer {
         map<boolean> blockedGroups = {};
         foreach sqs:Message message in messages {
             if !self.isRunning() {
-                self.returnToQueue(message, delaySeconds = 0);
+                // A new replica starts with a closed circuit, so messages must still wait out an open period.
+                self.returnToQueue(message, delaySeconds = self.breaker.remainingOpenSeconds());
                 continue;
             }
             if self.breaker.currentState() == OPEN {

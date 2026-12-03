@@ -7,6 +7,7 @@ import ballerina/http;
 import ballerina/lang.runtime;
 import ballerina/os;
 import ballerina/test;
+import ballerina/time;
 import ballerina/uuid;
 import ballerinax/aws.auth;
 import ballerinax/aws.sqs;
@@ -226,8 +227,13 @@ function stopFinishesCurrentMessageAndReturnsTheRest() returns error? {
     int accepted = eventIds.filter(id => isAccepted(id)).length();
     test:assertEquals(actual = accepted, expected = 1, msg = "the message being processed was finished");
     // The visibility timeout is 20 s, so seeing the other messages within a few seconds means they were returned.
-    test:assertEquals(actual = (check receiveFor(sqsClient, queues.queueUrl, 5)).length(), expected = 3,
-            msg = "the rest of the batch was returned to the queue at once");
+    // A receive count of 2 shows the consumer had received them; SQS may return only part of a batch.
+    sqs:Message[] returned = check receiveFor(sqsClient, queues.queueUrl, 5);
+    test:assertEquals(actual = returned.length(), expected = 3, msg = "the rest of the batch was returned at once");
+    foreach sqs:Message message in returned {
+        test:assertEquals(actual = receiveCountOf(message), expected = 2,
+                msg = "the returned message had been received by the consumer");
+    }
 }
 
 function createIntegrationClient() returns sqs:Client|error {
@@ -345,15 +351,16 @@ function receiveAll(sqs:Client sqsClient, string queueUrl) returns string[]|erro
 # + sqsClient - The SQS client
 # + queueUrl - The queue to read
 # + seconds - How long to keep receiving
-# + return - The bodies of the messages received in that time
-function receiveFor(sqs:Client sqsClient, string queueUrl, decimal seconds) returns string[]|error {
-    string[] bodies = [];
-    decimal waited = 0;
-    while waited < seconds {
-        bodies.push(...check receiveAll(sqsClient, queueUrl));
-        waited += 2d;
+# + return - The messages received in that time, with their receive counts
+function receiveFor(sqs:Client sqsClient, string queueUrl, decimal seconds) returns sqs:Message[]|error {
+    sqs:Message[] received = [];
+    decimal deadline = time:monotonicNow() + seconds;
+    while time:monotonicNow() < deadline {
+        sqs:Message[] messages = check sqsClient->receiveMessage(queueUrl, waitTimeSeconds = 1,
+            maxNumberOfMessages = 10, messageSystemAttributeNames = [sqs:APPROXIMATE_RECEIVE_COUNT]);
+        received.push(...messages);
     }
-    return bodies;
+    return received;
 }
 
 function attributeOf(sqs:Message message, string name) returns string? {

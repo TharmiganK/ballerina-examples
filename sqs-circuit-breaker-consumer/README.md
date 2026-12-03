@@ -411,7 +411,7 @@ check sqsClient->setQueueAttributes(queueUrl, {
 ### Making the numbers fit together
 
 1. **Visibility timeout vs. processing time.** With a 10 s HTTP timeout and batches of 10: 10 × 10 s = 100 s, so the default of 150 s leaves a margin. If you add HTTP retries, use the worst case of all attempts and waits per message.
-2. **`maxReceiveCount` vs. `maxAttempts`.** Receives that do not count as attempts still raise the receive count: half-open trials, messages returned when the circuit opens during a batch, and messages held back behind their FIFO group. Allow headroom for these:
+2. **`maxReceiveCount` vs. `maxAttempts`.** Receives that do not count as attempts still raise the receive count: half-open trials, messages returned when the circuit opens during a batch, messages held back behind their FIFO group, and messages returned when the consumer stops (up to a batch per replica on every deploy or scale-down). Allow headroom for these:
    - **Standard queues:** trials are spread across many messages, so `maxAttempts` + 10 to 15 is usually enough.
    - **FIFO queues with few groups:** the same message at the front of its group may be the trial message every time. During an outage it is received about once every `resetTime` seconds (about 2 times a minute with the defaults), because the first trial is sent as soon as the open period ends and a failed trial reopens the circuit. Size `maxReceiveCount` for your longest expected outage, up to the maximum of 1,000, or raise `resetTime`.
    - **`maxAttempts` is used up the same way.** Once the circuit closes, a message whose receive count already reached `maxAttempts` during the outage goes to the DLQ on its next failure, without a backoff retry. If that matters, raise `maxAttempts`, or track real attempts in a shared store (for example DynamoDB, keyed by message ID). SQS cannot change the attributes of a message in the queue, so the count cannot be kept on the message itself.
@@ -469,10 +469,10 @@ If you only need to process messages in windows, for example a nightly batch, ch
 `main` registers `QueueConsumer.stop()` with `runtime:onGracefulStop`, which Ballerina calls when the process receives SIGTERM, for example when Kubernetes stops a pod on a redeploy or scale-down. The process exits once `stop()` returns:
 
 1. The message being processed is finished, and its result is recorded as usual.
-2. The rest of its batch is returned to the queue at once with a visibility timeout of 0, so another replica can pick it up straight away.
+2. The rest of its batch is returned to the queue at once with a visibility timeout of 0, so another replica can pick it up straight away. If the circuit is open, the messages wait out the open period instead, because a new replica starts with a closed circuit.
 3. No new receive is started. A receive that is already waiting returns within `waitTimeSeconds`, and any messages it brings are returned to the queue too.
 
-A stop therefore takes at most `waitTimeSeconds` (20 s by default) or the time one message takes (the HTTP timeout, 10 s), whichever is longer. Kubernetes' default `terminationGracePeriodSeconds` of 30 s covers this; raise it if you increase the HTTP timeout. If the process is killed before it finishes, the message being processed is delivered again after its visibility timeout, and the idempotency key makes that harmless.
+A stop therefore takes about `waitTimeSeconds` (20 s by default) or the time one message takes (the HTTP timeout, 10 s), whichever is longer, plus one SQS call for each message returned to the queue. Kubernetes' default `terminationGracePeriodSeconds` of 30 s usually covers this; raise it if you increase the HTTP timeout, use large batches, or see slow SQS calls. If the process is killed before it finishes, the message being processed is delivered again after its visibility timeout, and the idempotency key makes that harmless.
 
 SIGTERM must reach the Java process. In a container image, start it in the exec form, e.g. `CMD ["java", "-jar", "sqs_circuit_breaker_consumer.jar"]`, not through a shell that does not forward signals.
 
